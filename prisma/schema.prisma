@@ -1,0 +1,33 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// A task the user wants to do, starting on startDate and lasting repeatDays days.
+model Activity {
+  id          String       @id @default(cuid())
+  title       String
+  notes       String?
+  startDate   DateTime     @db.Date
+  /// Local time of day, 24-hour "HH:mm".
+  startTime   String       @default("09:00")
+  repeatDays  Int          @default(1)
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  completions Completion[]
+}
+
+/// One check-off for a single calendar day of an activity.
+model Completion {
+  id         String   @id @default(cuid())
+  activityId String
+  activity   Activity @relation(fields: [activityId], references: [id], onDelete: Cascade)
+  date       DateTime @db.Date
+  createdAt  DateTime @default(now())
+
+  @@unique([activityId, date])
+}
