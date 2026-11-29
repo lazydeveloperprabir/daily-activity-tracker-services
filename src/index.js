@@ -1,27 +1,33 @@
-import "dotenv/config";
 import cors from "cors";
 import express from "express";
-import { PrismaClient } from "@prisma/client";
+import service from "./service.mjs";
 import { addDays, dayIndex, formatDate, parseDate, todayUtcDate } from "./dates.js";
 
-const prisma = new PrismaClient();
+// The service declaration supplies the database and the port; nothing comes
+// from the environment.
+const { db } = service.load();
+const orm = db.client.orm.public;
 const app = express();
-const PORT = Number(process.env.PORT) || 4000;
+const PORT = service.port();
 const MAX_REPEAT_DAYS = 365;
 
 app.use(cors());
 app.use(express.json());
 
+function rowDayIndex(row, day) {
+  return dayIndex({ ...row, startDate: parseDate(row.startDate) }, day);
+}
+
 function activityJson(activity, day) {
-  const index = day ? dayIndex(activity, day) : null;
+  const index = day ? rowDayIndex(activity, day) : null;
   const completed = day
-    ? activity.completions.some((c) => formatDate(c.date) === formatDate(day))
+    ? activity.completions.some((c) => c.date === formatDate(day))
     : undefined;
   return {
     id: activity.id,
     title: activity.title,
     notes: activity.notes,
-    startDate: formatDate(activity.startDate),
+    startDate: activity.startDate,
     startTime: activity.startTime,
     repeatDays: activity.repeatDays,
     dayIndex: index,
@@ -56,13 +62,14 @@ app.get("/health", (_req, res) => {
 app.get("/activities", route(async (req, res) => {
   const day = parseDate(req.query.date) ?? todayUtcDate();
   const earliest = addDays(day, -(MAX_REPEAT_DAYS - 1));
-  const rows = await prisma.activity.findMany({
-    where: { startDate: { lte: day, gte: earliest } },
-    include: { completions: { where: { date: day } } },
-    orderBy: [{ startDate: "asc" }, { createdAt: "asc" }],
-  });
+  const rows = await orm.Activity
+    .where((a) => a.startDate.lte(formatDate(day)))
+    .where((a) => a.startDate.gte(formatDate(earliest)))
+    .include("completions", (c) => c.where((m) => m.date.eq(formatDate(day))))
+    .orderBy([(a) => a.startDate.asc(), (a) => a.createdAt.asc()])
+    .all();
   const activities = rows
-    .filter((row) => dayIndex(row, day) != null)
+    .filter((row) => rowDayIndex(row, day) != null)
     .map((row) => activityJson(row, day));
   res.json({ date: formatDate(day), activities });
 }));
@@ -90,15 +97,20 @@ app.post("/activities", route(async (req, res) => {
     return;
   }
 
-  const created = await prisma.activity.create({
-    data: { title, notes, startDate, startTime, repeatDays },
-    include: { completions: true },
-  });
+  const created = await orm.Activity
+    .include("completions")
+    .create({
+      title,
+      notes,
+      startDate: formatDate(startDate),
+      startTime,
+      repeatDays,
+    });
   res.status(201).json(activityJson(created, startDate));
 }));
 
 app.patch("/activities/:id", route(async (req, res) => {
-  const existing = await prisma.activity.findUnique({ where: { id: req.params.id } });
+  const existing = await orm.Activity.first({ id: req.params.id });
   if (!existing) {
     res.status(404).json({ error: "Activity not found." });
     return;
@@ -123,7 +135,7 @@ app.patch("/activities/:id", route(async (req, res) => {
       res.status(400).json({ error: "startDate must be YYYY-MM-DD." });
       return;
     }
-    data.startDate = startDate;
+    data.startDate = formatDate(startDate);
   }
   if (req.body?.repeatDays != null) {
     const repeatDays = readRepeatDays(req.body.repeatDays);
@@ -142,55 +154,52 @@ app.patch("/activities/:id", route(async (req, res) => {
     data.startTime = startTime;
   }
 
-  const updated = await prisma.activity.update({
-    where: { id: existing.id },
-    data,
-    include: { completions: true },
-  });
-  res.json(activityJson(updated, updated.startDate));
+  const updated = await orm.Activity
+    .include("completions")
+    .where({ id: existing.id })
+    .update(data);
+  res.json(activityJson(updated, parseDate(updated.startDate)));
 }));
 
 app.delete("/activities/:id", route(async (req, res) => {
-  try {
-    await prisma.activity.delete({ where: { id: req.params.id } });
-    res.status(204).end();
-  } catch {
+  const existing = await orm.Activity.first({ id: req.params.id });
+  if (!existing) {
     res.status(404).json({ error: "Activity not found." });
+    return;
   }
+  await orm.Activity.where({ id: req.params.id }).delete();
+  res.status(204).end();
 }));
 
 app.post("/activities/:id/completions", route(async (req, res) => {
-  const activity = await prisma.activity.findUnique({ where: { id: req.params.id } });
+  const activity = await orm.Activity.first({ id: req.params.id });
   if (!activity) {
     res.status(404).json({ error: "Activity not found." });
     return;
   }
   const day = parseDate(req.body?.date) ?? todayUtcDate();
-  if (dayIndex(activity, day) == null) {
+  if (rowDayIndex(activity, day) == null) {
     res.status(400).json({ error: "That date is outside this activity." });
     return;
   }
-  await prisma.completion.upsert({
-    where: { activityId_date: { activityId: activity.id, date: day } },
+  await orm.Completion.upsert({
+    create: { activityId: activity.id, date: formatDate(day) },
     update: {},
-    create: { activityId: activity.id, date: day },
   });
-  const fresh = await prisma.activity.findUnique({
-    where: { id: activity.id },
-    include: { completions: { where: { date: day } } },
-  });
+  const fresh = await orm.Activity
+    .include("completions", (c) => c.where((m) => m.date.eq(formatDate(day))))
+    .first({ id: activity.id });
   res.json(activityJson(fresh, day));
 }));
 
 app.delete("/activities/:id/completions", route(async (req, res) => {
   const day = parseDate(req.query.date) ?? todayUtcDate();
-  await prisma.completion.deleteMany({
-    where: { activityId: req.params.id, date: day },
-  });
-  const activity = await prisma.activity.findUnique({
-    where: { id: req.params.id },
-    include: { completions: { where: { date: day } } },
-  });
+  await orm.Completion
+    .where({ activityId: req.params.id, date: formatDate(day) })
+    .deleteAll();
+  const activity = await orm.Activity
+    .include("completions", (c) => c.where((m) => m.date.eq(formatDate(day))))
+    .first({ id: req.params.id });
   if (!activity) {
     res.status(404).json({ error: "Activity not found." });
     return;
